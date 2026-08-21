@@ -1,355 +1,265 @@
-use crate::checks::{Check, CheckResult, CheckStatus};
 use anyhow::Result;
-use reqwest::Client;
-use scraper::Html;
-use std::time::Duration;
-use url::Url;
+use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
 
-pub struct Scanner {
-    client: Client,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodebaseScan {
+    pub path: String,
+    pub language: Option<String>,
+    pub has_llms_txt: bool,
+    pub has_readme: bool,
+    pub has_openapi: bool,
+    pub has_mcp_docs: bool,
+    pub has_api_docs: bool,
+    pub has_robots_txt: bool,
+    pub has_sitemap: bool,
+    pub has_structured_errors: bool,
+    pub has_provenance: bool,
+    pub has_batch_ops: bool,
+    pub has_json_output: bool,
+    pub has_cli: bool,
+    pub has_mcp_server: bool,
+    pub has_tests: bool,
+    pub has_ci: bool,
+    pub files: Vec<String>,
+    pub score: f64,
 }
 
-impl Scanner {
-    pub fn new() -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent("AgentSEO-Scanner/0.1")
-            .build()
-            .unwrap();
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OptimizationGap {
+    pub id: String,
+    pub category: String,
+    pub title: String,
+    pub description: String,
+    pub severity: String,
+    pub file_to_create: Option<String>,
+}
 
-        Self { client }
-    }
+pub fn scan_codebase(path: &str) -> Result<CodebaseScan> {
+    let mut has_llms_txt = false;
+    let mut has_readme = false;
+    let mut has_openapi = false;
+    let mut has_mcp_docs = false;
+    let mut has_api_docs = false;
+    let mut has_robots_txt = false;
+    let mut has_sitemap = false;
+    let mut has_structured_errors = false;
+    let mut has_provenance = false;
+    let mut has_batch_ops = false;
+    let mut has_json_output = false;
+    let mut has_cli = false;
+    let mut has_mcp_server = false;
+    let mut has_tests = false;
+    let mut has_ci = false;
+    let mut files = Vec::new();
+    let mut language = None;
 
-    pub async fn scan(&self, url: &str) -> Result<Vec<CheckResult>> {
-        let parsed_url = Url::parse(url)?;
-        let base_url = format!("{}://{}", parsed_url.scheme(), parsed_url.host_str().unwrap_or(""));
+    for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        let relative = entry.path().strip_prefix(path).unwrap_or(entry.path()).to_string_lossy().to_string();
 
-        let mut results = Vec::new();
+        if entry.file_type().is_file() {
+            files.push(relative.clone());
 
-        // Fetch main page
-        let resp = self.client.get(url).send().await?;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let html_text = resp.text().await?;
-
-        // Check HTTPS
-        results.push(self.check_https(&parsed_url));
-
-        // Check security headers
-        results.push(self.check_hsts(&headers));
-
-        // Check HTML size
-        results.push(self.check_html_size(&html_text));
-
-        // Parse HTML
-        let document = Html::parse_document(&html_text);
-
-        // Check semantic HTML
-        results.push(self.check_semantic_html(&document));
-
-        // Check form labels
-        results.push(self.check_form_labels(&document));
-
-        // Check meta dates
-        results.push(self.check_meta_dates(&document));
-
-        // Check canonical URL
-        results.push(self.check_canonical(&document, url));
-
-        // Check meta title
-        results.push(self.check_meta_title(&document));
-
-        // Check meta description
-        results.push(self.check_meta_description(&document));
-
-        // Check headings
-        results.push(self.check_headings(&document));
-
-        // Check robots.txt
-        results.push(self.check_robots_txt(&base_url).await);
-
-        // Check sitemap
-        results.push(self.check_sitemap(&base_url).await);
-
-        // Check llms.txt
-        results.push(self.check_llms_txt(&base_url).await);
-
-        // Check OpenAPI
-        results.push(self.check_openapi(&base_url).await);
-
-        // Check MCP
-        results.push(self.check_mcp(&base_url).await);
-
-        Ok(results)
-    }
-
-    fn check_https(&self, url: &Url) -> CheckResult {
-        let pass = url.scheme() == "https";
-        CheckResult {
-            check_id: "security-https".into(),
-            status: if pass { CheckStatus::Pass } else { CheckStatus::Fail },
-            message: if pass { "Site uses HTTPS".into() } else { "Site does not use HTTPS".into() },
-            evidence: Some(url.scheme().to_string()),
-            score: if pass { 1.0 } else { 0.0 },
-        }
-    }
-
-    fn check_hsts(&self, headers: &reqwest::header::HeaderMap) -> CheckResult {
-        let pass = headers.contains_key("strict-transport-security");
-        CheckResult {
-            check_id: "security-hsts".into(),
-            status: if pass { CheckStatus::Pass } else { CheckStatus::Warn },
-            message: if pass { "HSTS header present".into() } else { "HSTS header missing".into() },
-            evidence: headers.get("strict-transport-security").and_then(|v| v.to_str().ok()).map(String::from),
-            score: if pass { 1.0 } else { 0.5 },
-        }
-    }
-
-    fn check_html_size(&self, html: &str) -> CheckResult {
-        let size_kb = html.len() as f64 / 1024.0;
-        let pass = size_kb < 50.0;
-        CheckResult {
-            check_id: "perf-html-size".into(),
-            status: if pass { CheckStatus::Pass } else { CheckStatus::Warn },
-            message: format!("HTML size: {:.1}KB", size_kb),
-            evidence: Some(format!("{:.1}KB", size_kb)),
-            score: if pass { 1.0 } else if size_kb < 100.0 { 0.5 } else { 0.0 },
-        }
-    }
-
-    fn check_semantic_html(&self, doc: &Html) -> CheckResult {
-        let semantic_tags = ["article", "nav", "main", "section", "header", "footer", "aside"];
-        let mut semantic_count = 0;
-        for tag in &semantic_tags {
-            semantic_count += doc.select(&scraper::Selector::parse(tag).unwrap()).count();
-        }
-
-        let div_count = doc.select(&scraper::Selector::parse("div").unwrap()).count();
-        let ratio = if div_count > 0 { semantic_count as f64 / div_count as f64 } else { 1.0 };
-        let pass = ratio > 0.1 || semantic_count > 3;
-
-        CheckResult {
-            check_id: "html-semantic".into(),
-            status: if pass { CheckStatus::Pass } else { CheckStatus::Warn },
-            message: format!("{} semantic elements, {} divs", semantic_count, div_count),
-            evidence: Some(format!("semantic:{}, divs:{}", semantic_count, div_count)),
-            score: if pass { 1.0 } else { 0.5 },
-        }
-    }
-
-    fn check_form_labels(&self, doc: &Html) -> CheckResult {
-        let inputs = doc.select(&scraper::Selector::parse("input").unwrap()).count();
-        let labels = doc.select(&scraper::Selector::parse("label").unwrap()).count();
-
-        if inputs == 0 {
-            return CheckResult {
-                check_id: "html-form-labels".into(),
-                status: CheckStatus::Skip,
-                message: "No forms found".into(),
-                evidence: None,
-                score: 1.0,
-            };
-        }
-
-        let pass = labels >= inputs;
-        CheckResult {
-            check_id: "html-form-labels".into(),
-            status: if pass { CheckStatus::Pass } else { CheckStatus::Warn },
-            message: format!("{} inputs, {} labels", inputs, labels),
-            evidence: Some(format!("inputs:{}, labels:{}", inputs, labels)),
-            score: if pass { 1.0 } else { 0.5 },
-        }
-    }
-
-    fn check_meta_dates(&self, doc: &Html) -> CheckResult {
-        let has_date_published = doc.select(&scraper::Selector::parse("meta[property='article:published_time']").unwrap()).count() > 0
-            || doc.select(&scraper::Selector::parse("meta[name='date']").unwrap()).count() > 0;
-        let has_date_modified = doc.select(&scraper::Selector::parse("meta[property='article:modified_time']").unwrap()).count() > 0
-            || doc.select(&scraper::Selector::parse("meta[name='last-modified']").unwrap()).count() > 0;
-
-        let pass = has_date_published && has_date_modified;
-        CheckResult {
-            check_id: "html-meta-dates".into(),
-            status: if pass { CheckStatus::Pass } else if has_date_published { CheckStatus::Warn } else { CheckStatus::Fail },
-            message: if pass { "Both datePublished and dateModified present".into() }
-                     else if has_date_published { "Only datePublished present".into() }
-                     else { "No meta dates found".into() },
-            evidence: None,
-            score: if pass { 1.0 } else if has_date_published { 0.5 } else { 0.0 },
-        }
-    }
-
-    fn check_canonical(&self, doc: &Html, _current_url: &str) -> CheckResult {
-        let canonical = doc.select(&scraper::Selector::parse("link[rel='canonical']").unwrap())
-            .next()
-            .and_then(|el| el.value().attr("href").map(String::from));
-
-        let pass = canonical.is_some();
-        CheckResult {
-            check_id: "html-canonical".into(),
-            status: if pass { CheckStatus::Pass } else { CheckStatus::Warn },
-            message: if let Some(ref c) = canonical { format!("Canonical: {}", c) } else { "No canonical URL found".into() },
-            evidence: canonical,
-            score: if pass { 1.0 } else { 0.5 },
-        }
-    }
-
-    fn check_meta_title(&self, doc: &Html) -> CheckResult {
-        let title = doc.select(&scraper::Selector::parse("title").unwrap())
-            .next()
-            .map(|el| el.text().collect::<String>());
-
-        let pass = title.as_ref().map_or(false, |t| !t.is_empty() && t.len() > 5);
-        CheckResult {
-            check_id: "seo-meta-title".into(),
-            status: if pass { CheckStatus::Pass } else { CheckStatus::Fail },
-            message: if let Some(ref t) = title { format!("Title: {}", t) } else { "No title tag found".into() },
-            evidence: title,
-            score: if pass { 1.0 } else { 0.0 },
-        }
-    }
-
-    fn check_meta_description(&self, doc: &Html) -> CheckResult {
-        let description = doc.select(&scraper::Selector::parse("meta[name='description']").unwrap())
-            .next()
-            .and_then(|el| el.value().attr("content").map(String::from));
-
-        let pass = description.as_ref().map_or(false, |d| !d.is_empty() && d.len() > 20);
-        CheckResult {
-            check_id: "seo-meta-description".into(),
-            status: if pass { CheckStatus::Pass } else { CheckStatus::Fail },
-            message: if let Some(ref d) = description { format!("Description: {}...", &d[..50.min(d.len())]) } else { "No meta description found".into() },
-            evidence: description,
-            score: if pass { 1.0 } else { 0.0 },
-        }
-    }
-
-    fn check_headings(&self, doc: &Html) -> CheckResult {
-        let h1_count = doc.select(&scraper::Selector::parse("h1").unwrap()).count();
-        let pass = h1_count == 1;
-        CheckResult {
-            check_id: "seo-headings".into(),
-            status: if pass { CheckStatus::Pass } else if h1_count > 1 { CheckStatus::Warn } else { CheckStatus::Fail },
-            message: format!("{} h1 tags found", h1_count),
-            evidence: Some(h1_count.to_string()),
-            score: if pass { 1.0 } else { 0.5 },
-        }
-    }
-
-    async fn check_robots_txt(&self, base_url: &str) -> CheckResult {
-        let url = format!("{}/robots.txt", base_url);
-        match self.client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let text = resp.text().await.unwrap_or_default();
-                let has_disallow_all = text.contains("Disallow: /");
-                CheckResult {
-                    check_id: "agent-robots-txt".into(),
-                    status: if has_disallow_all { CheckStatus::Fail } else { CheckStatus::Pass },
-                    message: if has_disallow_all { "robots.txt blocks all crawlers".into() } else { "robots.txt allows crawlers".into() },
-                    evidence: Some(text.chars().take(500).collect()),
-                    score: if has_disallow_all { 0.0 } else { 1.0 },
+            // Detect language
+            if language.is_none() {
+                if entry.path().extension().map_or(false, |e| e == "rs") {
+                    language = Some("rust".into());
+                } else if entry.path().extension().map_or(false, |e| e == "ts" || e == "js") {
+                    language = Some("typescript".into());
+                } else if entry.path().extension().map_or(false, |e| e == "py") {
+                    language = Some("python".into());
+                } else if entry.path().extension().map_or(false, |e| e == "go") {
+                    language = Some("go".into());
                 }
             }
-            _ => CheckResult {
-                check_id: "agent-robots-txt".into(),
-                status: CheckStatus::Warn,
-                message: "No robots.txt found".into(),
-                evidence: None,
-                score: 0.5,
-            },
+
+            match file_name.as_str() {
+                "llms.txt" => has_llms_txt = true,
+                "README.md" | "readme.md" => has_readme = true,
+                "openapi.json" | "openapi.yaml" | "openapi.yml" => has_openapi = true,
+                "robots.txt" => has_robots_txt = true,
+                "sitemap.xml" => has_sitemap = true,
+                _ => {}
+            }
+
+            if relative.contains("mcp") || relative.contains("MCP") {
+                has_mcp_docs = true;
+            }
+            if relative.contains("api") && (relative.ends_with(".md") || relative.ends_with(".json")) {
+                has_api_docs = true;
+            }
+            if relative.contains("test") || relative.contains("spec") {
+                has_tests = true;
+            }
+            if relative.contains(".github") || relative.contains("ci") || relative.contains(".gitlab-ci") {
+                has_ci = true;
+            }
+            if relative.contains("mcp") && (relative.ends_with(".rs") || relative.ends_with(".ts") || relative.ends_with(".py") || relative.ends_with(".go")) {
+                has_mcp_server = true;
+            }
+            if file_name.contains("cli") || file_name.contains("main") || file_name.contains("bin") {
+                has_cli = true;
+            }
+        }
+
+        // Check file contents
+        if entry.file_type().is_file() {
+            if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                if content.contains("retryable") || content.contains("retry_after") {
+                    has_structured_errors = true;
+                }
+                if content.contains("verified_at") || content.contains("provenance") || content.contains("schema_version") {
+                    has_provenance = true;
+                }
+                if content.contains("batch") || content.contains("bulk") {
+                    has_batch_ops = true;
+                }
+                if content.contains("json") || content.contains("serde_json") || content.contains("JSON") {
+                    has_json_output = true;
+                }
+            }
         }
     }
 
-    async fn check_sitemap(&self, base_url: &str) -> CheckResult {
-        let url = format!("{}/sitemap.xml", base_url);
-        match self.client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let text = resp.text().await.unwrap_or_default();
-                let has_lastmod = text.contains("lastmod");
-                CheckResult {
-                    check_id: "agent-sitemap".into(),
-                    status: if has_lastmod { CheckStatus::Pass } else { CheckStatus::Warn },
-                    message: if has_lastmod { "Sitemap with lastmod found".into() } else { "Sitemap found but no lastmod".into() },
-                    evidence: Some(text.chars().take(500).collect()),
-                    score: if has_lastmod { 1.0 } else { 0.5 },
-                }
-            }
-            _ => CheckResult {
-                check_id: "agent-sitemap".into(),
-                status: CheckStatus::Fail,
-                message: "No sitemap.xml found".into(),
-                evidence: None,
-                score: 0.0,
-            },
-        }
+    let mut score = 0.0;
+    if has_llms_txt { score += 0.15; }
+    if has_readme { score += 0.1; }
+    if has_openapi { score += 0.15; }
+    if has_mcp_docs { score += 0.1; }
+    if has_api_docs { score += 0.1; }
+    if has_robots_txt { score += 0.05; }
+    if has_sitemap { score += 0.05; }
+    if has_structured_errors { score += 0.1; }
+    if has_provenance { score += 0.1; }
+    if has_batch_ops { score += 0.05; }
+    if has_json_output { score += 0.05; }
+    if has_mcp_server { score += 0.1; }
+
+    Ok(CodebaseScan {
+        path: path.to_string(),
+        language,
+        has_llms_txt,
+        has_readme,
+        has_openapi,
+        has_mcp_docs,
+        has_api_docs,
+        has_robots_txt,
+        has_sitemap,
+        has_structured_errors,
+        has_provenance,
+        has_batch_ops,
+        has_json_output,
+        has_cli,
+        has_mcp_server,
+        has_tests,
+        has_ci,
+        files,
+        score,
+    })
+}
+
+pub fn analyze_gaps(scan: &CodebaseScan) -> Vec<OptimizationGap> {
+    let mut gaps = Vec::new();
+
+    if !scan.has_llms_txt {
+        gaps.push(OptimizationGap {
+            id: "GAP-001".into(),
+            category: "agent-discovery".into(),
+            title: "Add llms.txt".into(),
+            description: "Create llms.txt with product description, tools, API, and links for agent discovery".into(),
+            severity: "critical".into(),
+            file_to_create: Some("llms.txt".into()),
+        });
     }
 
-    async fn check_llms_txt(&self, base_url: &str) -> CheckResult {
-        let url = format!("{}/llms.txt", base_url);
-        match self.client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let text = resp.text().await.unwrap_or_default();
-                CheckResult {
-                    check_id: "html-llms-txt".into(),
-                    status: CheckStatus::Pass,
-                    message: "llms.txt found".into(),
-                    evidence: Some(text.chars().take(500).collect()),
-                    score: 1.0,
-                }
-            }
-            _ => CheckResult {
-                check_id: "html-llms-txt".into(),
-                status: CheckStatus::Fail,
-                message: "No llms.txt found".into(),
-                evidence: None,
-                score: 0.0,
-            },
-        }
+    if !scan.has_openapi {
+        gaps.push(OptimizationGap {
+            id: "GAP-002".into(),
+            category: "api-specification".into(),
+            title: "Add OpenAPI spec".into(),
+            description: "Create docs/openapi.json with API schema for machine-readable discovery".into(),
+            severity: "high".into(),
+            file_to_create: Some("docs/openapi.json".into()),
+        });
     }
 
-    async fn check_openapi(&self, base_url: &str) -> CheckResult {
-        let url = format!("{}/openapi.json", base_url);
-        match self.client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let text = resp.text().await.unwrap_or_default();
-                let is_valid_json = serde_json::from_str::<serde_json::Value>(&text).is_ok();
-                CheckResult {
-                    check_id: "api-openapi".into(),
-                    status: if is_valid_json { CheckStatus::Pass } else { CheckStatus::Warn },
-                    message: if is_valid_json { "OpenAPI spec found".into() } else { "openapi.json exists but invalid JSON".into() },
-                    evidence: Some(text.chars().take(500).collect()),
-                    score: if is_valid_json { 1.0 } else { 0.5 },
-                }
-            }
-            _ => CheckResult {
-                check_id: "api-openapi".into(),
-                status: CheckStatus::Fail,
-                message: "No openapi.json found".into(),
-                evidence: None,
-                score: 0.0,
-            },
-        }
+    if !scan.has_mcp_docs {
+        gaps.push(OptimizationGap {
+            id: "GAP-003".into(),
+            category: "mcp-design".into(),
+            title: "Add MCP documentation".into(),
+            description: "Create docs/mcp.md with tool definitions, schemas, and annotations".into(),
+            severity: "high".into(),
+            file_to_create: Some("docs/mcp.md".into()),
+        });
     }
 
-    async fn check_mcp(&self, base_url: &str) -> CheckResult {
-        let url = format!("{}/mcp", base_url);
-        match self.client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                CheckResult {
-                    check_id: "mcp-exists".into(),
-                    status: CheckStatus::Pass,
-                    message: "MCP endpoint found".into(),
-                    evidence: None,
-                    score: 1.0,
-                }
-            }
-            _ => CheckResult {
-                check_id: "mcp-exists".into(),
-                status: CheckStatus::Fail,
-                message: "No MCP endpoint found".into(),
-                evidence: None,
-                score: 0.0,
-            },
-        }
+    if !scan.has_api_docs {
+        gaps.push(OptimizationGap {
+            id: "GAP-004".into(),
+            category: "agent-documentation".into(),
+            title: "Add API documentation".into(),
+            description: "Create docs/api.md with endpoint specs, request/response schemas".into(),
+            severity: "high".into(),
+            file_to_create: Some("docs/api.md".into()),
+        });
     }
+
+    if !scan.has_structured_errors {
+        gaps.push(OptimizationGap {
+            id: "GAP-005".into(),
+            category: "structured-errors".into(),
+            title: "Add structured error responses".into(),
+            description: "Implement error format: { code, message, retryable, retry_after_ms }".into(),
+            severity: "high".into(),
+            file_to_create: None,
+        });
+    }
+
+    if !scan.has_provenance {
+        gaps.push(OptimizationGap {
+            id: "GAP-006".into(),
+            category: "provenance".into(),
+            title: "Add provenance metadata".into(),
+            description: "Add verification_method, confidence, checked_at, schema_version to outputs".into(),
+            severity: "high".into(),
+            file_to_create: None,
+        });
+    }
+
+    if !scan.has_robots_txt {
+        gaps.push(OptimizationGap {
+            id: "GAP-007".into(),
+            category: "crawler-access".into(),
+            title: "Add robots.txt".into(),
+            description: "Create robots.txt allowing search and agent crawlers".into(),
+            severity: "medium".into(),
+            file_to_create: Some("static/robots.txt".into()),
+        });
+    }
+
+    if !scan.has_sitemap {
+        gaps.push(OptimizationGap {
+            id: "GAP-008".into(),
+            category: "crawler-access".into(),
+            title: "Add sitemap.xml".into(),
+            description: "Create sitemap.xml with accurate lastmod timestamps".into(),
+            severity: "medium".into(),
+            file_to_create: Some("static/sitemap.xml".into()),
+        });
+    }
+
+    if !scan.has_batch_ops {
+        gaps.push(OptimizationGap {
+            id: "GAP-009".into(),
+            category: "batch-operations".into(),
+            title: "Add batch operations".into(),
+            description: "Support multiple items in a single API/MCP call".into(),
+            severity: "medium".into(),
+            file_to_create: None,
+        });
+    }
+
+    gaps
 }

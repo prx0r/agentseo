@@ -1,15 +1,15 @@
-mod checks;
+mod optimizer;
 mod scanner;
 
 use anyhow::Result;
-use checks::{all_checks, CheckCategory};
 use clap::{Parser, Subcommand};
-use scanner::Scanner;
+use optimizer::{apply_plan, generate_plan, generate_report};
+use scanner::scan_codebase;
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
 #[command(name = "agentseo")]
-#[command(about = "Agent-native web performance checker")]
+#[command(about = "MCP server that inspects codebases and makes them agent-optimized")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -17,25 +17,42 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Scan a URL against all agent-native checks
+    /// Scan a codebase for agent-optimization gaps
     Scan {
-        /// URL to scan
-        url: String,
-
-        /// Output format
-        #[arg(short, long, default_value = "table")]
-        format: OutputFormat,
-
-        /// Only run checks in a specific category
-        #[arg(short, long)]
-        category: Option<String>,
+        /// Path to codebase
+        path: String,
     },
 
-    /// List all available checks
-    Checks {
-        /// Filter by category
+    /// Analyze gaps and generate optimization plan
+    Plan {
+        /// Path to codebase
+        path: String,
+    },
+
+    /// Apply optimizations (creates missing files)
+    Apply {
+        /// Path to codebase
+        path: String,
+
+        /// Dry run (show what would be created)
         #[arg(short, long)]
-        category: Option<String>,
+        dry_run: bool,
+    },
+
+    /// Full workflow: scan + plan + apply + report
+    Optimize {
+        /// Path to codebase
+        path: String,
+
+        /// Dry run
+        #[arg(short, long)]
+        dry_run: bool,
+    },
+
+    /// Generate optimization report as structured data
+    Report {
+        /// Path to codebase
+        path: String,
     },
 
     /// Run MCP server
@@ -46,161 +63,129 @@ enum Commands {
     },
 }
 
-#[derive(Debug, Clone, clap::ValueEnum)]
-enum OutputFormat {
-    Table,
-    Json,
-    Markdown,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ScanReport {
-    url: String,
-    scanned_at: String,
-    total_checks: usize,
-    passed: usize,
-    failed: usize,
-    warnings: usize,
-    skipped: usize,
-    score: f64,
-    results: Vec<checks::CheckResult>,
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Scan { url, format, category } => {
-            let scanner = Scanner::new();
-            let results = scanner.scan(&url).await?;
+        Commands::Scan { path } => {
+            let scan = scan_codebase(&path)?;
+            println!("\n🔍 Codebase Scan: {}\n", path);
+            println!("Language: {}", scan.language.as_deref().unwrap_or("unknown"));
+            println!("Files: {}", scan.files.len());
+            println!("Score: {:.0}%\n", scan.score * 100.0);
 
-            let filtered = if let Some(ref cat) = category {
-                let cat_enum = match cat.as_str() {
-                    "html" => Some(CheckCategory::Html),
-                    "javascript" | "js" => Some(CheckCategory::JavaScript),
-                    "assets" => Some(CheckCategory::Assets),
-                    "caching" | "cache" => Some(CheckCategory::Caching),
-                    "api" => Some(CheckCategory::Api),
-                    "mcp" => Some(CheckCategory::Mcp),
-                    "seo" => Some(CheckCategory::Seo),
-                    "agent" => Some(CheckCategory::Agent),
-                    "performance" | "perf" => Some(CheckCategory::Performance),
-                    "security" => Some(CheckCategory::Security),
-                    _ => None,
+            println!("✅ Agent-optimized features:");
+            if scan.has_llms_txt { println!("  ✓ llms.txt"); }
+            if scan.has_openapi { println!("  ✓ OpenAPI spec"); }
+            if scan.has_mcp_docs { println!("  ✓ MCP documentation"); }
+            if scan.has_api_docs { println!("  ✓ API documentation"); }
+            if scan.has_structured_errors { println!("  ✓ Structured errors"); }
+            if scan.has_provenance { println!("  ✓ Provenance metadata"); }
+            if scan.has_batch_ops { println!("  ✓ Batch operations"); }
+            if scan.has_json_output { println!("  ✓ JSON output"); }
+            if scan.has_mcp_server { println!("  ✓ MCP server"); }
+
+            println!("\n❌ Missing features:");
+            if !scan.has_llms_txt { println!("  ✗ llms.txt"); }
+            if !scan.has_openapi { println!("  ✗ OpenAPI spec"); }
+            if !scan.has_mcp_docs { println!("  ✗ MCP documentation"); }
+            if !scan.has_api_docs { println!("  ✗ API documentation"); }
+            if !scan.has_structured_errors { println!("  ✗ Structured errors"); }
+            if !scan.has_provenance { println!("  ✗ Provenance metadata"); }
+            if !scan.has_batch_ops { println!("  ✗ Batch operations"); }
+            if !scan.has_robots_txt { println!("  ✗ robots.txt"); }
+            if !scan.has_sitemap { println!("  ✗ sitemap.xml"); }
+        }
+
+        Commands::Plan { path } => {
+            let scan = scan_codebase(&path)?;
+            let plan = generate_plan(&scan);
+
+            println!("\n📋 Optimization Plan: {}\n", path);
+            println!("Score: {:.0}% → {:.0}%\n", plan.score_before * 100.0, plan.score_after * 100.0);
+            println!("Gaps found: {}\n", plan.gaps.len());
+
+            for gap in &plan.gaps {
+                let severity = match gap.severity.as_str() {
+                    "critical" => "🔴",
+                    "high" => "🟠",
+                    "medium" => "🟡",
+                    _ => "🟢",
                 };
-                if let Some(c) = cat_enum {
-                    let check_ids: Vec<String> = checks::checks_by_category(&c).into_iter().map(|c| c.id).collect();
-                    results.into_iter().filter(|r| check_ids.contains(&r.check_id)).collect()
-                } else {
-                    results
+                println!("{} {} - {}", severity, gap.id, gap.title);
+                println!("   {}", gap.description);
+                if let Some(ref file) = gap.file_to_create {
+                    println!("   → Create: {}", file);
                 }
-            } else {
-                results
-            };
-
-            let passed = filtered.iter().filter(|r| r.status == checks::CheckStatus::Pass).count();
-            let failed = filtered.iter().filter(|r| r.status == checks::CheckStatus::Fail).count();
-            let warnings = filtered.iter().filter(|r| r.status == checks::CheckStatus::Warn).count();
-            let skipped = filtered.iter().filter(|r| r.status == checks::CheckStatus::Skip).count();
-            let total = filtered.len();
-            let score = if total > 0 { passed as f64 / total as f64 } else { 0.0 };
-
-            let report = ScanReport {
-                url: url.clone(),
-                scanned_at: chrono::Utc::now().to_rfc3339(),
-                total_checks: total,
-                passed,
-                failed,
-                warnings,
-                skipped,
-                score,
-                results: filtered,
-            };
-
-            match format {
-                OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
-                }
-                OutputFormat::Markdown => {
-                    println!("# Agent SEO Report: {}\n", url);
-                    println!("**Score: {:.0}%** ({}/{} passed)\n", score * 100.0, passed, total);
-                    println!("| Status | Check | Message |");
-                    println!("|--------|-------|---------|");
-                    for r in &report.results {
-                        let icon = match r.status {
-                            checks::CheckStatus::Pass => "✅",
-                            checks::CheckStatus::Fail => "❌",
-                            checks::CheckStatus::Warn => "⚠️",
-                            checks::CheckStatus::Skip => "⏭️",
-                            checks::CheckStatus::Error => "🔥",
-                        };
-                        println!("| {} | {} | {} |", icon, r.check_id, r.message);
-                    }
-                }
-                OutputFormat::Table => {
-                    println!("\n🔍 Agent SEO Scan: {}\n", url);
-                    println!("Score: {:.0}% ({}/{} passed)\n", score * 100.0, passed, total);
-
-                    for r in &report.results {
-                        let icon = match r.status {
-                            checks::CheckStatus::Pass => "✅",
-                            checks::CheckStatus::Fail => "❌",
-                            checks::CheckStatus::Warn => "⚠️",
-                            checks::CheckStatus::Skip => "⏭️",
-                            checks::CheckStatus::Error => "🔥",
-                        };
-                        println!("{} {:30} {}", icon, r.check_id, r.message);
-                    }
-
-                    println!("\n---");
-                    println!("✅ Passed: {} | ❌ Failed: {} | ⚠️ Warnings: {} | ⏭️ Skipped: {}", passed, failed, warnings, skipped);
-                }
+                println!();
             }
         }
 
-        Commands::Checks { category } => {
-            let checks = if let Some(ref cat) = category {
-                let cat_enum = match cat.as_str() {
-                    "html" => Some(CheckCategory::Html),
-                    "javascript" | "js" => Some(CheckCategory::JavaScript),
-                    "assets" => Some(CheckCategory::Assets),
-                    "caching" | "cache" => Some(CheckCategory::Caching),
-                    "api" => Some(CheckCategory::Api),
-                    "mcp" => Some(CheckCategory::Mcp),
-                    "seo" => Some(CheckCategory::Seo),
-                    "agent" => Some(CheckCategory::Agent),
-                    "performance" | "perf" => Some(CheckCategory::Performance),
-                    "security" => Some(CheckCategory::Security),
-                    _ => None,
-                };
-                if let Some(c) = cat_enum {
-                    checks::checks_by_category(&c)
-                } else {
-                    all_checks()
-                }
-            } else {
-                all_checks()
-            };
+        Commands::Apply { path, dry_run } => {
+            let scan = scan_codebase(&path)?;
+            let plan = generate_plan(&scan);
+            let applied = apply_plan(&plan, dry_run)?;
 
-            println!("\n📋 Available Checks ({} total)\n", checks.len());
-            for c in &checks {
-                let severity = match c.severity {
-                    checks::Severity::Critical => "🔴",
-                    checks::Severity::High => "🟠",
-                    checks::Severity::Medium => "🟡",
-                    checks::Severity::Low => "🟢",
-                    checks::Severity::Info => "⚪",
-                };
-                println!("{} {:35} {}", severity, c.id, c.name);
+            println!("\n🚀 {} Optimizations\n", if dry_run { "Dry Run" } else { "Applied" });
+
+            for opt in &applied {
+                let icon = if dry_run { "📝" } else { "✅" };
+                println!("{} {} - {}", icon, opt.file, opt.reason);
             }
+
+            if !dry_run {
+                println!("\nScore: {:.0}% → {:.0}%", plan.score_before * 100.0, plan.score_after * 100.0);
+            }
+        }
+
+        Commands::Optimize { path, dry_run } => {
+            println!("🔍 Scanning codebase...");
+            let scan = scan_codebase(&path)?;
+
+            println!("📋 Generating plan...");
+            let plan = generate_plan(&scan);
+
+            println!("🚀 Applying optimizations...");
+            let applied = apply_plan(&plan, dry_run)?;
+
+            println!("📊 Generating report...");
+            let report = generate_report(&plan, &applied);
+
+            println!("\n✅ Optimization Complete\n");
+            println!("Score: {:.0}% → {:.0}%", plan.score_before * 100.0, plan.score_after * 100.0);
+            println!("Files created: {}", applied.len());
+            println!("\nReport saved to: {}/OPTIMIZATION_REPORT.json", path);
+
+            if !dry_run {
+                std::fs::write(format!("{}/OPTIMIZATION_REPORT.json", path), &report)?;
+            }
+
+            println!("\n{}", report);
+        }
+
+        Commands::Report { path } => {
+            let scan = scan_codebase(&path)?;
+            let plan = generate_plan(&scan);
+            let applied = apply_plan(&plan, true)?;
+            let report = generate_report(&plan, &applied);
+            println!("{}", report);
         }
 
         Commands::Serve { transport } => {
             println!("🚀 Starting AgentSEO MCP server (transport: {})", transport);
-            println!("   Tools: scan_url, list_checks, get_check_details");
-            // MCP server would be implemented here
-            // For now, just a placeholder
+            println!("\n📦 Tools:");
+            println!("   scan_codebase     - Scan a codebase for agent-optimization gaps");
+            println!("   analyze_gaps      - Analyze gaps and generate optimization plan");
+            println!("   generate_optimizations - Create missing agent-optimized files");
+            println!("   apply_optimizations    - Write files to the codebase");
+            println!("   generate_report        - Create structured optimization report");
+            println!("\n📋 Usage:");
+            println!("   1. scan_codebase(path) → get gaps");
+            println!("   2. analyze_gaps(scan) → plan");
+            println!("   3. generate_optimizations(plan) → files");
+            println!("   4. apply_optimizations(plan) → written");
+            println!("   5. generate_report(plan) → JSON report");
         }
     }
 
