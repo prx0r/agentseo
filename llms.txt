@@ -1,0 +1,34 @@
+# AgentSEO
+
+> MCP server that inspects codebases and makes them agent-optimized. Scans any project, identifies missing agent-friendly files, and generates them automatically.
+
+## What it does
+
+AgentSEO scans a codebase and checks for 12 agent-optimization features: llms.txt, OpenAPI, MCP docs, API docs, structured errors, provenance metadata, batch operations, robots.txt, sitemap.xml, JSON output, MCP server, and CLI.
+
+## Quick start
+
+```bash
+# Build
+cargo build --release
+
+# Scan a project
+./target/release/agentseo scan /path/to/project
+
+# Full optimization
+./target/release/agentseo optimize /path/to/project
+```
+
+## MCP Tools
+
+- `scan_codebase` — Scan a codebase for agent-optimization gaps
+- `analyze_gaps` — Generate optimization plan
+- `generate_optimizations` — Create missing files
+- `apply_optimizations` — Write files to the codebase
+- `generate_report` — Create structured optimization report
+
+## Links
+
+- [GitHub](https://github.com/prx0r/agentseo)
+- [MCP Documentation](/docs/mcp.md)
+- [API Documentation](/docs/api.md)
